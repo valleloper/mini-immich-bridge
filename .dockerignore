@@ -1,0 +1,17 @@
+.git
+.github
+.pre-commit-config.yaml
+pyproject.toml
+tests
+examples
+__pycache__
+*.py[cod]
+.venv
+config.env
+.env
+.env.*
+photos
+cache
+README.md
+LICENSE
+.DS_Store

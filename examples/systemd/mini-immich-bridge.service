@@ -1,0 +1,26 @@
+[Unit]
+Description=mini-immich-bridge (read-only Immich-compatible photo folder bridge)
+After=network-online.target
+Wants=network-online.target
+# Optional: if your photos live on an external mount (e.g. USB HDD), uncomment:
+# After=mnt-photos.mount
+# RequiresMountsFor=/mnt/photos
+# ConditionPathIsMountPoint=/mnt/photos
+
+[Service]
+Type=simple
+# Replace with a dedicated non-privileged user (e.g. immich-bridge or your service user)
+User=immich-bridge
+Group=immich-bridge
+EnvironmentFile=/etc/mini-immich-bridge/config.env
+ExecStart=/opt/mini-immich-bridge/.venv/bin/python /opt/mini-immich-bridge/immich_bridge.py
+Restart=on-failure
+RestartSec=5
+MemoryMax=128M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/cache/mini-immich-bridge /tmp
+
+[Install]
+WantedBy=multi-user.target

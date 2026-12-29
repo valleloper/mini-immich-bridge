@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+.mypy_cache/
+.ruff_cache/
+*.py[cod]
+config.env
+.env
+.env.*
+!.env.example
+!config.env.example
+photos/
+cache/
+.DS_Store

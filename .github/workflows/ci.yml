@@ -1,0 +1,211 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Secret scan (gitleaks)
+        uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install lint and type-check dependencies
+        run: pip install -r requirements.txt ruff mypy
+
+      - name: Ruff lint
+        run: ruff check .
+
+      - name: Ruff format check
+        run: ruff format --check .
+
+      - name: Mypy type check
+        run: mypy immich_bridge.py tests
+
+      - name: Dependency CVE audit (pip-audit)
+        uses: pypa/gh-action-pip-audit@v1.1.0
+        with:
+          inputs: requirements.txt
+          # Not affected: bridge never uses PIL.ImageMath and does not process TIFF files.
+          # Remove once Pillow 13.1.0+ is released on PyPI.
+          ignore-vulns: CVE-2026-137940
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Syntax check
+        run: python -m py_compile immich_bridge.py tests/test_immich_bridge.py
+
+      - name: Run unit tests (pure stdlib fallback, without Pillow)
+        run: python -m unittest discover -s tests -v
+
+      - name: Install Pillow
+        run: pip install -r requirements.txt
+
+      - name: Run unit tests (with Pillow)
+        run: python -m unittest discover -s tests -v
+
+  docker:
+    needs: [lint-and-security, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build local test image (amd64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: mini-immich-bridge:ci
+
+      - name: Smoke-test container
+        run: |
+          mkdir -p /tmp/mib-ci/photos/Vacation /tmp/mib-ci/cache
+          chmod 777 /tmp/mib-ci/photos/Vacation /tmp/mib-ci/cache
+          docker run --rm -v /tmp/mib-ci/photos:/photos mini-immich-bridge:ci \
+            python -c "from PIL import Image; Image.new('RGB', (400, 200), (20, 120, 200)).save('/photos/Vacation/sample.jpg', format='JPEG')"
+          SMOKE_KEY=$(python3 -c "import secrets; print(secrets.token_hex(16))")
+          docker run -d --name mib-ci \
+            -p 127.0.0.1:18095:8095 \
+            --read-only --tmpfs /tmp \
+            -e "API_KEY=${SMOKE_KEY}" \
+            -e ALLOWED_SUBNETS=127.0.0.0/8,::1/128,172.16.0.0/12 \
+            -v /tmp/mib-ci/photos:/photos:ro \
+            -v /tmp/mib-ci/cache:/cache \
+            mini-immich-bridge:ci
+          trap 'docker rm -f mib-ci >/dev/null 2>&1 || true; rm -rf /tmp/mib-ci' EXIT
+          SMOKE_KEY="$SMOKE_KEY" python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          base = "http://127.0.0.1:18095"
+          api_key = os.environ["SMOKE_KEY"]
+
+          def req(path, method="GET", key=None, body=None):
+              headers = {}
+              if key is not None:
+                  headers["x-api-key"] = key
+              data = None
+              if body is not None:
+                  headers["Content-Type"] = "application/json"
+                  data = json.dumps(body).encode("utf-8")
+              request = urllib.request.Request(
+                  base + path, data=data, headers=headers, method=method
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=5) as resp:
+                      return resp.status, resp.read()
+              except urllib.error.HTTPError as exc:
+                  return exc.code, exc.read()
+
+          for _ in range(20):
+              try:
+                  status, body = req("/health")
+                  if status == 200:
+                      break
+              except Exception:
+                  pass
+              time.sleep(0.5)
+          else:
+              raise SystemExit("Container did not become ready in time")
+
+          health = json.loads(body)
+          assert status == 200 and health["photoCount"] == 1 and health["albumCount"] == 1, health
+
+          status, body = req("/api/server/ping")
+          assert status == 200 and json.loads(body) == {"res": "pong"}, body
+
+          status, _ = req("/api/albums")
+          assert status == 401, f"Expected 401 without key, got {status}"
+
+          status, body = req("/api/albums", key=api_key)
+          albums = json.loads(body)
+          assert status == 200 and len(albums) == 1 and albums[0]["albumName"] == "Vacation", albums
+          album_id = albums[0]["id"]
+
+          status, body = req(
+              "/api/search/random",
+              method="POST",
+              key=api_key,
+              body={"size": 5, "albumIds": [album_id]},
+          )
+          items = json.loads(body)
+          assert status == 200 and len(items) == 1, items
+          asset_id = items[0]["id"]
+
+          for suffix in ("thumbnail", "original"):
+              status, raw = req(f"/api/assets/{asset_id}/{suffix}", key=api_key)
+              assert status == 200 and raw.startswith(b"\xff\xd8"), f"{suffix} failed: {status}"
+          PY
+
+      - name: Log in to GHCR
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        if: startsWith(github.ref, 'refs/tags/v')
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/mini-immich-bridge
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+
+      - name: Build and push multi-arch image
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}

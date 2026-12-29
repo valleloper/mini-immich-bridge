@@ -1,0 +1,80 @@
+services:
+  yuvomi:
+    image: ghcr.io/ulsklyc/yuvomi:latest
+    container_name: yuvomi
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "3000:3000"
+    depends_on:
+      mini-immich-bridge:
+        condition: service_healthy
+    environment:
+      - DB_ENCRYPTION_KEY=${DB_ENCRYPTION_KEY}
+      - SESSION_SECRET=${SESSION_SECRET}
+      - TZ=${TZ:-UTC}
+      - IMMICH_URL=http://mini-immich-bridge:8095
+      - IMMICH_API_KEY=${IMMICH_BRIDGE_API_KEY}
+      - IMMICH_SCREENSAVER_ALBUM_ID=${IMMICH_SCREENSAVER_ALBUM_ID:-}
+    volumes:
+      - ./yuvomi-data:/data
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  mini-immich-bridge:
+    image: ghcr.io/valleloper/mini-immich-bridge:latest
+    # To build locally instead of pulling from GHCR, uncomment:
+    # build: ../..
+    container_name: mini-immich-bridge
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    mem_limit: 128m
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      - API_KEY=${IMMICH_BRIDGE_API_KEY}
+      - PHOTO_DIR=/photos
+      - CACHE_DIR=/cache
+      - ALLOWED_SUBNETS=127.0.0.0/8,::1/128,172.16.0.0/12
+      - MAX_DIMENSION=${BRIDGE_MAX_DIMENSION:-1920}
+      - CAPTION_SHOW_DATE=${BRIDGE_CAPTION_SHOW_DATE:-true}
+      - CAPTION_SHOW_FOLDER=${BRIDGE_CAPTION_SHOW_FOLDER:-true}
+      - CAPTION_FOLDER_MODE=${BRIDGE_CAPTION_FOLDER_MODE:-leaf}
+      - PREWARM_INTERVAL_SEC=0
+    volumes:
+      - ./photos:/photos:ro
+      - ./cache:/cache
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Optional web UI for uploading photos into ./photos:
+  # Start with: docker compose --profile filebrowser up -d
+  filebrowser-quantum:
+    image: gtstef/filebrowser:stable
+    container_name: filebrowser-quantum
+    profiles:
+      - filebrowser
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "8085:80"
+    environment:
+      - TZ=${TZ:-UTC}
+    volumes:
+      - ./photos:/srv/photos
+      - ./filebrowser-data:/home/filebrowser/data
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
